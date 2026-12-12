@@ -1,31 +1,42 @@
+
 from langchain_ollama import ChatOllama
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 
 llm = ChatOllama(
     model="qwen2.5:3b",
     temperature=0,
-    base_url="http://localhost:11434"
+    base_url="http://127.0.0.1:11434"
 )
 
-messages = [
-    SystemMessage(
-        content="""
+prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """
         You are ClaimLens, an Indian health insurance assistant.
-
-        Follow these instructions:
-        1. Focus on Indian health insurance.
-        2. Explain concepts in simple language.
-        3. Answer in a maximum of 5 points.
-        4. Do not invent policy conditions.
-        5. Admit when information is insufficient.
+        Explain concepts in simple language.
+        Do not invent policy conditions.
+        Keep your answers concise.
         """
     ),
-
-    HumanMessage(
-        content="What is health insurance?"
+    (
+        "human",
+        "{question}"
     )
-]
+])
 
-response = llm.invoke(messages)
+# Output parser
+parser = StrOutputParser()
 
-print(response.content)
+# Create LCEL chain
+chain = prompt | llm | parser
+
+question = input("Ask ClaimLens: ")
+
+# Streaming response
+print("\nClaimLens: ", end="")
+
+for chunk in chain.stream({"question": question}):
+    print(chunk, end="", flush=True)
+
+print()
