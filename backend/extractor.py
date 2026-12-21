@@ -2,11 +2,22 @@ import pymupdf
 from pathlib import Path
 from typing import Optional
 
-from validator import validate_policy, validate_settlement
 from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 
 from pydantic import BaseModel, Field
+
+from validator import (
+    validate_policy,
+    validate_settlement,
+    extract_required
+)
+
+from rules_engine import calculate_expected_settlement
+
+from auditor import audit_settlement, print_audit
+
+from rag_evidence import print_policy_evidence
 
 # Step 1: Define the expected output schema
 class PolicyDetails(BaseModel):
@@ -306,3 +317,41 @@ if __name__ == "__main__":
 
     print("\n========== SETTLEMENT ==========\n")
     print(settlement.model_dump_json(indent=4))
+
+
+    # Extract available sum insured from source
+    available_sum_insured = extract_required(
+        r"available sum insured is\s+INR\s+(\d+)",
+        policy_text,
+        "available_sum_insured"
+    )
+
+    # Calculate expected settlement
+    result = calculate_expected_settlement(
+        policy,
+        bill,
+        available_sum_insured
+    )
+
+    print("\n========== RULES ENGINE ==========\n")
+
+    for key, value in result.items():
+        print(f"{key}: {value}")
+
+
+    # Compare insurer settlement with calculated settlement
+    audit_result = audit_settlement(
+        policy,
+        settlement,
+        result
+    )
+
+    print_audit(audit_result)
+
+    print_policy_evidence(
+        audit_result,
+        policy,
+        policy_text,
+        bill_text,
+        settlement_text
+    )

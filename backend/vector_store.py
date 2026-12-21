@@ -7,7 +7,7 @@ from pdf_loader import load_and_split_pdf
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-PDF_PATH = BASE_DIR / "data" / "policy.pdf"
+PDF_PATH = BASE_DIR / "data" / "synthetic_policy.pdf"
 
 DB_PATH = BASE_DIR / "chroma_db"
 

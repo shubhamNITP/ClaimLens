@@ -11,7 +11,7 @@ from langchain_core.output_parsers import StrOutputParser
 # Step 1: Configure paths
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-PDF_PATH = BASE_DIR / "data" / "policy.pdf"
+PDF_PATH = BASE_DIR / "data" / "synthetic_policy.pdf"
 DB_PATH = BASE_DIR / "chroma_db"
 
 document_id = sha256(
