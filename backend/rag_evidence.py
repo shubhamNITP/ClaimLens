@@ -1,4 +1,5 @@
 
+
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +19,46 @@ def _clean(text):
     return " ".join(text.split())
 
 
+def make_upload_search(policy_text, source):
+    """Build a small, private hybrid index for just this request's six clauses."""
+    from langchain_core.documents import Document
+    from langchain_core.vectorstores import InMemoryVectorStore
+    from langchain_ollama import OllamaEmbeddings
+    from rank_bm25 import BM25Okapi
+
+    def tokens(text):
+        return re.findall(r"\w+", text.casefold())
+
+    # Keeping clauses whole avoids cutting a citation across two chunks.
+    blocks = re.split(r"(?im)(?=^Clause[ \t]+\d+[ \t]*:)", policy_text)[1:]
+    docs = [
+        Document(page_content=block.strip(), metadata={"source": source, "page": 0, "pos": i})
+        for i, block in enumerate(blocks)
+    ]
+    if not docs:
+        raise ValueError("No numbered policy clauses found.")
+    sparse = BM25Okapi([tokens(doc.page_content) for doc in docs])
+    embeddings = OllamaEmbeddings(model="nomic-embed-text", base_url="http://127.0.0.1:11434")
+    dense = InMemoryVectorStore(embedding=embeddings)
+    dense.add_documents(documents=docs)
+
+    def search(question, top_k=5):
+        scores = sparse.get_scores(tokens(question))
+        lexical = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
+        semantic = [d.metadata["pos"] for d in
+                    dense.similarity_search(question, k=len(docs))]
+
+        # Reciprocal rank fusion uses ranks rather than incompatible raw scores.
+        fused = [0.0] * len(docs)
+        for ranking in (lexical, semantic):
+            for rank, i in enumerate(ranking, start=1):
+                fused[i] += 1 / (60 + rank)
+        best = sorted(range(len(docs)), key=lambda i: fused[i], reverse=True)
+        return [docs[i] for i in best[:top_k]]
+
+    return search
+
+
 def _one(pattern, text):
     matches = re.findall(pattern, text, flags=re.I | re.M)
     if len(matches) != 1:
@@ -35,7 +76,7 @@ def _reference(category, letter):
     return _one(r"^Policy reference:[ \t]*Clause[ \t]+(\d+)[ \t]*$", matches[0])
 
 
-def _find_clause(category, ref, policy_text, search):
+def _find_clause(category, ref, policy_text, search, upload_name=None):
     heading, terms = TOPICS[category]
     # Only one exact clause number with the expected heading is acceptable.
     blocks = re.split(r"(?im)(?=^Clause[ \t]+\d+[ \t]*:)", policy_text)
@@ -51,13 +92,19 @@ def _find_clause(category, ref, policy_text, search):
     for doc in search(f"Clause {ref} {heading} {terms}", top_k=5):
         meta = doc.metadata
         source = meta.get("source") or meta.get("file_path")
-        if not source or Path(source).resolve() != POLICY_PATH.resolve():
-            continue
         page = meta.get("page")
-        if type(page) is not int or page < 0:
+        if not source or type(page) is not int or page < 0:
             continue
         chunk = _clean(doc.page_content)
         if _clean(hits[0]) not in chunk or chunk not in _clean(policy_text):
+            continue
+        if upload_name is not None:
+            # The API already extracted and validated this single page.
+            # An upload filename is never opened as a local filesystem path.
+            if source == upload_name and page == 0:
+                return _clean(body), page + 1
+            continue
+        if Path(source).resolve() != POLICY_PATH.resolve():
             continue
         # The project loader uses zero-based page indexes. Verify the actual PDF page
         # before turning the index into a page number for the user.
@@ -106,7 +153,8 @@ def _explain(row, bill_text, policy):
     return comparison + " Check how the policy rule was applied."
 
 
-def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *, search, llm=None):
+def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *,
+                   search, llm=None, upload_name=None):
     """Return evidence rows separately so a future API can reuse them."""
     if audit["status"] == "CHECK_INPUT":
         return [{"status": "CHECK_INPUT", "reason": audit["reason"]}]
@@ -121,7 +169,9 @@ def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *, se
             continue
         category = row["category"]
         ref = _reference(category, settlement_text)
-        hit = _find_clause(category, ref, policy_text, search) if ref and category in TOPICS else None
+        hit = None
+        if ref and category in TOPICS:
+            hit = _find_clause(category, ref, policy_text, search, upload_name)
         if not hit:
             rows.append({"category": category, "status": "NO_EVIDENCE",
                          "reason": "Check the letter reference, policy text and indexed PDF."})
@@ -146,7 +196,7 @@ def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *, se
         quote, method = _select_quote(llm, category, body)
         rows.append({"category": category, "status": row["finding"],
                      "explanation": _explain(row, bill_text, policy),
-                     "source": POLICY_PATH.name, "page": page, "clause": ref,
+                     "source": upload_name or POLICY_PATH.name, "page": page, "clause": ref,
                      "quote": quote, "method": method})
     return rows
 
