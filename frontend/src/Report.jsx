@@ -141,7 +141,9 @@ function Source({ item }) {
     .replace('Engine deduction: ', 'ClaimLens calculates ')
   return <div className="citation">
     <div className="quote">
-      <div><strong>Clause {item.clause}</strong><span>Page {item.page}</span></div>
+      <div><strong>Clause {item.clause}</strong><span>
+        {item.end_page ? 'Pages ' + item.page + '–' + item.end_page : 'Page ' + item.page}
+      </span></div>
       <blockquote>“{item.quote}”</blockquote>
     </div>
     <p>{explanation}</p>

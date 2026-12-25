@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ClipboardCheck, History as HistoryIcon, Plus, RotateCw, LoaderCircle, LockKeyhole } from 'lucide-react'
-import { checkHealth, listAudits, readAudit, runAudit } from './api'
+import { checkHealth, checkPdfs, listAudits, readAudit, runAudit } from './api'
 import Report from './Report'
 import History from './History'
 import Intake from './Intake'
@@ -112,7 +112,8 @@ function App() {
               <RotateCw />Retry
             </button>
           </div>}
-          <Intake onRun={startAudit} running={running} onCancel={report ? () => navigate('report') : null} />
+          <Intake onRun={startAudit} onPreview={checkPdfs} running={running}
+            onCancel={report ? () => navigate('report') : null} />
         </> : <Report report={report} />}
     </main>
     <footer className="wrap page-footer">

@@ -1,0 +1,31 @@
+.pdf-actions { gap: 9px; flex-wrap: wrap }
+.pdf-actions > span { margin-right: auto }
+.pdf-preview { min-width: 0; display: flex; flex-direction: column; padding: 24px }
+.pdf-preview .panel-head { flex-wrap: wrap; gap: 8px }
+.pdf-tabs { display: flex; margin: 18px 0 6px; border-bottom: 1px solid var(--line); gap: 18px }
+.pdf-tabs button {
+  font-size: 13px; color: var(--muted); font-weight: 575; padding: 8px 3px 11px;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.pdf-tabs button[aria-pressed=true] { color: var(--purple); border-color: currentColor; font-weight: 680 }
+.pdf-preview dl { margin: 0 0 20px; flex: 1 }
+.pdf-preview dl > div {
+  display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr) auto; align-items: center;
+  gap: 8px; font-size: 13px; padding: 12px 0; line-height: 1.4;
+}
+.pdf-preview dl > div + div { border-top: 1px solid #eeeff6 }
+.pdf-preview dt { color: var(--body) }
+.pdf-preview dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; font-weight: 630 }
+.pdf-preview .page-number { font-size: 11px; font-weight: 540; color: var(--muted); background: #f4f5f9; padding: 2px 5px; border-radius: 6px }
+.pdf-preview p { display: flex; gap: 9px; font-size: 12px; line-height: 1.55; padding: 13px; border-radius: 10px; background: #f6f5fe }
+.pdf-preview p svg { width: 15px; height: 15px; margin-top: 2px; color: var(--purple) }
+@media screen and (max-width: 1060px) {
+  .pdf-preview { padding: 18px }
+  .pdf-preview dl > div { font-size: 12px }
+}
+@media screen and (max-width: 550px) {
+  .pdf-actions > span { flex-basis: 100% }
+  .pdf-actions .btn { flex: 1; font-size: 12px; padding: 0 7px; gap: 5px }
+  .pdf-preview .panel-head h2 { font-size: 16px }
+  .pdf-preview dl > div { grid-template-columns: minmax(0,1fr) minmax(0,1.55fr) auto; gap: 5px }
+}

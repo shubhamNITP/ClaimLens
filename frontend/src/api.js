@@ -15,7 +15,7 @@ async function request(path, options = {}) {
   if (Array.isArray(why)) {
     throw new Error(why.map(item => [item.loc?.at(-1), item.msg].join(' — ')).join('. '))
   }
-  if (response.status === 404) throw new Error('This route is missing. Check the Day 13 API on port 8000.')
+  if (response.status === 404) throw new Error('This route is missing. Check the local API on port 8000.')
   throw new Error('Cannot reach the local API. Start FastAPI on 127.0.0.1:8000 and retry.')
 }
 
@@ -32,10 +32,17 @@ export function readAudit(id, signal) {
 }
 
 export function runAudit(files) {
-  // A POST writes one new record. Never run or retry this from a React effect.
   if (!files) return request('/audit/demo', { method: 'POST' })
+  return submitPdfs('/audit/upload', files)
+}
+
+export function checkPdfs(files, signal) {
+  return submitPdfs('/audit/preview', files, signal)
+}
+
+function submitPdfs(path, files, signal) {
   const body = new FormData()
   for (const key of ['policy', 'bill', 'settlement']) body.append(key, files[key])
   // The browser adds the multipart boundary when given FormData.
-  return request('/audit/upload', { method: 'POST', body })
+  return request(path, { method: 'POST', body, signal })
 }

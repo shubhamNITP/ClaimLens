@@ -1,5 +1,3 @@
-
-
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -7,10 +5,10 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from threading import Lock
+from types import SimpleNamespace
 from typing import Literal
 
 import httpx
-import pymupdf
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -21,12 +19,12 @@ from auditor import audit_settlement
 from extractor import (
     extract_hospital_bill, extract_pdf_text, extract_policy, extract_settlement_letter,
 )
-from rag_evidence import build_evidence, make_upload_search
+from pdf_layouts import MARKER, LayoutError, parse_claim
+from rag_evidence import build_evidence, upload_evidence
 from rules_engine import calculate_expected_settlement
 from validator import extract_required, validate_policy, validate_settlement
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-MARKER = "SYNTHETIC DOCUMENT - FOR TESTING ONLY"
 MAX_FILE = 2 * 1024 * 1024
 audit_lock = Lock()
 logger = logging.getLogger("uvicorn.error")
@@ -49,7 +47,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="ClaimLens", version="0.3.0", lifespan=lifespan,
+    title="ClaimLens", version="0.4.0", lifespan=lifespan,
     description="Local synthetic claims only. Completed reports are saved to MongoDB when available.",
 )
 
@@ -85,6 +83,7 @@ class Citation(BaseModel):
     explanation: str
     source: str
     page: int
+    end_page: int | None = None
     clause: str
     quote: str
     method: str
@@ -94,6 +93,23 @@ class MissingEvidence(BaseModel):
     category: str
     status: Literal["NO_EVIDENCE"]
     reason: str
+
+
+class PreviewField(BaseModel):
+    label: str
+    value: str
+    page: int
+    kind: Literal["money", "days", "percent", "text"]
+
+
+class PreviewDocument(BaseModel):
+    role: Literal["policy", "bill", "settlement"]
+    pages: int
+    fields: list[PreviewField]
+
+
+class PdfPreview(BaseModel):
+    documents: list[PreviewDocument]
 
 
 class AuditReport(BaseModel):
@@ -182,25 +198,14 @@ def read_demo():
     return texts
 
 
-def read_upload(upload: UploadFile, role: str) -> str:
+def read_upload(upload: UploadFile, role: str) -> bytes:
     """Read a bounded, text-based PDF. Never use the submitted name as a path."""
     raw = upload.file.read(MAX_FILE + 1)
     if len(raw) > MAX_FILE:
         raise HTTPException(413, f"{role} exceeds 2 MiB.")
     if not raw.startswith(b"%PDF-"):
         raise HTTPException(415, f"{role} must be a PDF file.")
-    try:
-        with pymupdf.open(stream=raw, filetype="pdf") as pdf:
-            if not pdf.is_pdf or pdf.needs_pass or len(pdf) != 1:
-                raise HTTPException(422, f"Use a single-page, unencrypted {role} PDF.")
-            text = pdf[0].get_text()
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(422, f"Cannot read the {role} PDF.") from error
-    if not text.strip() or len(text) > 12000:
-        raise HTTPException(422, f"Use a short, text-based {role} PDF. Scans are unsupported.")
-    return text
+    return raw
 
 
 def validate_documents(texts):
@@ -252,38 +257,51 @@ def check_amounts(policy, bill, letter, texts):
             raise HTTPException(422, f"Check the extracted {label} against the PDF.")
 
 
-# 4. A new upload gets its own search function. It never reads the demo index.
-def collect_evidence(report, policy, texts, upload_name=None):
+# 4. Uploads use the current file. The built-in demo keeps its original index.
+def collect_evidence(report, policy, texts=None, *, claim=None, source=None):
     if report["status"] == "MATCH":
         return "NOT_NEEDED", [], None
+    warning = None
     try:
-        if upload_name is None:
+        if claim is not None:
+            from extractor import llm
+            rows, warning = upload_evidence(report, claim, source, llm)
+        else:
             from rag import PDF_PATH, llm
             if Path(PDF_PATH).resolve() != (DATA / "synthetic_policy.pdf").resolve():
                 return "UNAVAILABLE", [], "Check the synthetic policy path in rag.py."
-            from hybrid_rag import hybrid_search as search
-        else:
-            from extractor import llm
-            search = make_upload_search(texts[0], upload_name)
-        rows = build_evidence(report, policy, *texts, search=search, llm=llm,
-                              upload_name=upload_name)
+            from hybrid_rag import hybrid_search
+            rows = build_evidence(report, policy, *texts, search=hybrid_search, llm=llm)
     except Exception as error:
         logger.warning("Policy retrieval failed (%s)", type(error).__name__)
-        hint = ("Check Ollama and nomic-embed-text." if upload_name else
-                "Check Ollama embeddings and the demo policy index.")
-        return "UNAVAILABLE", [], hint
+        return "UNAVAILABLE", [], "Policy retrieval failed. Check the source PDF and local models."
 
     if any(row["status"] == "CHECK_INPUT" for row in rows):
         raise HTTPException(422, "Policy evidence conflicts with the extracted data.")
     flagged = {r["category"] for r in report["deductions"] if r["finding"] != "MATCH"}
     supported = {r["category"] for r in rows if r.get("quote")}
     if supported != flagged:
-        return "INCOMPLETE", rows, "Some flagged deductions have no matching clause."
-    return "COMPLETE", rows, None
+        return "INCOMPLETE", rows, "Some flagged deductions have no matching clause. " + (warning or "")
+    return "COMPLETE", rows, warning
 
 
-# 5. The PDF source varies. The extraction, calculation and audit stay identical.
-def audit_texts(texts, upload_name=None):
+def finish_audit(policy, bill, letter, available, *, texts=None, claim=None, source=None):
+    """Both input paths share the original calculator and settlement reconciliation."""
+    calculation = calculate_expected_settlement(policy, bill, available)
+    report = audit_settlement(policy, letter, calculation)
+    if report["status"] == "CHECK_INPUT":
+        raise HTTPException(422, report["reason"])
+    state, evidence, warning = collect_evidence(
+        report, policy, texts, claim=claim, source=source,
+    )
+    return AuditReport(
+        claim_number=letter.claim_number, total_bill=calculation["total_bill"],
+        evidence_status=state, evidence=evidence, warning=warning, **report,
+    )
+
+
+# 5. Keep LangChain structured extraction in the original demo.
+def audit_texts(texts):
     validate_documents(texts)
     policy_text, bill_text, letter_text = texts
     policy = validate_policy(extract_policy(policy_text), policy_text)
@@ -294,18 +312,10 @@ def audit_texts(texts, upload_name=None):
         r"available sum insured is\s+INR\s+(\d+)\.?\s*$",
         policy_text, "available sum insured"
     ))
-    calculation = calculate_expected_settlement(policy, bill, available)
-    report = audit_settlement(policy, letter, calculation)
-    if report["status"] == "CHECK_INPUT":
-        raise HTTPException(422, report["reason"])
-    state, evidence, warning = collect_evidence(report, policy, texts, upload_name)
-    return AuditReport(
-        claim_number=letter.claim_number, total_bill=calculation["total_bill"],
-        evidence_status=state, evidence=evidence, warning=warning, **report,
-    )
+    return finish_audit(policy, bill, letter, available, texts=texts)
 
 
-def run_audit(files=None):
+def run_audit(files=None, *, preview=False):
     # One audit at a time on a single local Uvicorn worker.
     if not audit_lock.acquire(blocking=False):
         raise HTTPException(429, "An audit is running. Wait for it to finish.")
@@ -313,12 +323,21 @@ def run_audit(files=None):
         if files is None:
             return audit_texts(read_demo())
         policy, bill, settlement = files
-        texts = [read_upload(policy, "policy"), read_upload(bill, "hospital bill"),
-                 read_upload(settlement, "settlement letter")]
-        # The basename is only a display label, even with Windows uploads.
+        claim = parse_claim(
+            read_upload(policy, "policy"), read_upload(bill, "hospital bill"),
+            read_upload(settlement, "settlement letter"),
+        )
+        if preview:
+            return claim.preview()
         name = PureWindowsPath(policy.filename or "uploaded_policy.pdf").name
         label = re.sub(r"[^a-zA-Z0-9_. -]", "_", name)[:120]
-        return audit_texts(texts, label or "uploaded_policy.pdf")
+        return finish_audit(
+            SimpleNamespace(**claim.policy.values), SimpleNamespace(**claim.bill.values),
+            SimpleNamespace(**claim.settlement.values), claim.policy.values["available_sum_insured"],
+            claim=claim, source=label or "uploaded_policy.pdf",
+        )
+    except LayoutError as error:
+        raise HTTPException(422, str(error)) from error
     except HTTPException:
         raise
     except (ConnectionError, httpx.RequestError, TimeoutError) as error:
@@ -356,6 +375,16 @@ def audit_demo():
     return record_run(run_audit(), "demo")
 
 
+@app.post("/audit/preview", response_model=PdfPreview)
+def preview_upload(
+    policy: UploadFile = File(..., json_schema_extra={"format": "binary"}),
+    bill: UploadFile = File(..., json_schema_extra={"format": "binary"}),
+    settlement: UploadFile = File(..., json_schema_extra={"format": "binary"}),
+):
+    """Check synthetic PDF fields and page numbers without inference or saving an audit."""
+    return run_audit((policy, bill, settlement), preview=True)
+
+
 @app.post("/audit/upload", response_model=AuditRun)
 def audit_upload(
     policy: UploadFile = File(..., description="Synthetic six-clause policy",
@@ -365,7 +394,9 @@ def audit_upload(
     settlement: UploadFile = File(..., description="Synthetic claim settlement letter",
                               json_schema_extra={"format": "binary"}),
 ):
-    """Use the generate_demo.py format. One text page per PDF, up to 2 MiB each.
+    """Upload three synthetic PDFs, each with 1–8 digital text pages up to 2 MiB.
+
+    Supports the original claim and the alternate layouts in data/layout_demo.
 
     All policy numbers must match. A positive payout_gap is a difference to review.
     """

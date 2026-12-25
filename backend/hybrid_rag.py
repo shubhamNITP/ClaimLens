@@ -5,6 +5,7 @@ from rank_bm25 import BM25Okapi
 from langchain_core.documents import Document
 from rag import vector_store, chain, format_docs
 
+from reranker import rerank_documents
 
 # Step 1: Load existing indexed chunks
 data = vector_store.get(
@@ -118,17 +119,31 @@ def reciprocal_rank_fusion(results, k=60):
 
 
 # Step 8: Hybrid retrieval
+
 def hybrid_search(question, top_k=3):
 
-    dense_results = dense_search(question)
-    sparse_results = sparse_search(question)
+    # Step 1: Retrieve candidates from both search systems
+    dense_results = dense_search(question, k=10)
 
+    sparse_results = sparse_search(question, k=10)
+
+    # Step 2: Combine rankings
     fused_results = reciprocal_rank_fusion([
         dense_results,
         sparse_results
     ])
 
-    return fused_results[:top_k]
+    # Step 3: Keep the top 10 unique candidates
+    candidates = fused_results[:10]
+
+    # Step 4: Rerank using the cross-encoder
+    final_results = rerank_documents(
+        question,
+        candidates,
+        top_k=top_k
+    )
+
+    return final_results
 
 
 # Step 9: Generate answer

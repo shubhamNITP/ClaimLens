@@ -1,10 +1,10 @@
-
-
 import re
 from decimal import Decimal
 from pathlib import Path
 
 import pymupdf
+
+from reranker import rerank_documents
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "data" / "synthetic_policy.pdf"
 TOPICS = {
@@ -19,7 +19,7 @@ def _clean(text):
     return " ".join(text.split())
 
 
-def make_upload_search(policy_text, source):
+def make_upload_search(clauses, source):
     """Build a small, private hybrid index for just this request's six clauses."""
     from langchain_core.documents import Document
     from langchain_core.vectorstores import InMemoryVectorStore
@@ -30,10 +30,12 @@ def make_upload_search(policy_text, source):
         return re.findall(r"\w+", text.casefold())
 
     # Keeping clauses whole avoids cutting a citation across two chunks.
-    blocks = re.split(r"(?im)(?=^Clause[ \t]+\d+[ \t]*:)", policy_text)[1:]
     docs = [
-        Document(page_content=block.strip(), metadata={"source": source, "page": 0, "pos": i})
-        for i, block in enumerate(blocks)
+        Document(page_content=clause.text, metadata={
+            "source": source, "page": clause.heading.page - 1,
+            "number": clause.number, "pos": i,
+        })
+        for i, clause in enumerate(clauses.values())
     ]
     if not docs:
         raise ValueError("No numbered policy clauses found.")
@@ -53,8 +55,24 @@ def make_upload_search(policy_text, source):
         for ranking in (lexical, semantic):
             for rank, i in enumerate(ranking, start=1):
                 fused[i] += 1 / (60 + rank)
-        best = sorted(range(len(docs)), key=lambda i: fused[i], reverse=True)
-        return [docs[i] for i in best[:top_k]]
+        best = sorted(
+            range(len(docs)),
+            key=lambda i: fused[i],
+            reverse=True
+        )
+
+        # Retrieve the top 10 RRF candidates
+        candidates = [
+            docs[i]
+            for i in best[:10]
+        ]
+
+        # Apply cross-encoder reranking
+        return rerank_documents(
+            question,
+            candidates,
+            top_k=top_k
+        )
 
     return search
 
@@ -76,7 +94,7 @@ def _reference(category, letter):
     return _one(r"^Policy reference:[ \t]*Clause[ \t]+(\d+)[ \t]*$", matches[0])
 
 
-def _find_clause(category, ref, policy_text, search, upload_name=None):
+def _find_clause(category, ref, policy_text, search):
     heading, terms = TOPICS[category]
     # Only one exact clause number with the expected heading is acceptable.
     blocks = re.split(r"(?im)(?=^Clause[ \t]+\d+[ \t]*:)", policy_text)
@@ -98,12 +116,6 @@ def _find_clause(category, ref, policy_text, search, upload_name=None):
         chunk = _clean(doc.page_content)
         if _clean(hits[0]) not in chunk or chunk not in _clean(policy_text):
             continue
-        if upload_name is not None:
-            # The API already extracted and validated this single page.
-            # An upload filename is never opened as a local filesystem path.
-            if source == upload_name and page == 0:
-                return _clean(body), page + 1
-            continue
         if Path(source).resolve() != POLICY_PATH.resolve():
             continue
         # The project loader uses zero-based page indexes. Verify the actual PDF page
@@ -116,7 +128,7 @@ def _find_clause(category, ref, policy_text, search, upload_name=None):
 
 def _select_quote(llm, category, body):
     # Extractive RAG. Fall back to the complete source passage on a paraphrase.
-    sentences = re.split(r"(?<=\.)\s+", body)
+    sentences = re.split(r"(?<!Rs\.)(?<=\.)\s+", body)
     if len(sentences) == 1 or llm is None:
         return body, "Full clause"
     try:
@@ -127,7 +139,7 @@ def _select_quote(llm, category, body):
             ("human", f"Topic: {category}. Which rule applies?\nPassage: {body}"),
         ])
         quote = _clean(response.content).strip('"')
-        if quote in sentences:
+        if quote in sentences and body.count(quote) == 1 and len(quote.split()) >= 3:
             return quote, "AI-selected quote"
     except Exception as error:
         # Local model failures must never invalidate the completed audit.
@@ -142,6 +154,12 @@ def _explain(row, bill_text, policy):
     if row["finding"] == "BASE_CHANGED":
         return (comparison + " The same copayment rate was applied to different "
                 "adjusted amounts. Review the earlier deductions first.")
+    if row["category"] == "Room rent" and isinstance(bill_text, dict):
+        days = bill_text["hospitalization_days"]
+        rent = bill_text["room_rent_per_day"]
+        unit = "day" if days == 1 else "days"
+        return (f"The bill lists {days} {unit} at INR {rent:,.2f} per day. "
+                f"The daily limit is INR {policy['room_rent_limit']:,.2f}. " + comparison)
     if row["category"] == "Room rent":
         days = _one(r"^Hospitalization duration: (\d+) days?\.?$", bill_text)
         rent = _one(r"^Room rent per day: INR (\d+)$", bill_text)
@@ -154,7 +172,7 @@ def _explain(row, bill_text, policy):
 
 
 def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *,
-                   search, llm=None, upload_name=None):
+                   search, llm=None):
     """Return evidence rows separately so a future API can reuse them."""
     if audit["status"] == "CHECK_INPUT":
         return [{"status": "CHECK_INPUT", "reason": audit["reason"]}]
@@ -171,7 +189,7 @@ def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *,
         ref = _reference(category, settlement_text)
         hit = None
         if ref and category in TOPICS:
-            hit = _find_clause(category, ref, policy_text, search, upload_name)
+            hit = _find_clause(category, ref, policy_text, search)
         if not hit:
             rows.append({"category": category, "status": "NO_EVIDENCE",
                          "reason": "Check the letter reference, policy text and indexed PDF."})
@@ -196,9 +214,61 @@ def build_evidence(audit, policy, policy_text, bill_text, settlement_text, *,
         quote, method = _select_quote(llm, category, body)
         rows.append({"category": category, "status": row["finding"],
                      "explanation": _explain(row, bill_text, policy),
-                     "source": upload_name or POLICY_PATH.name, "page": page, "clause": ref,
+                     "source": POLICY_PATH.name, "page": page, "clause": ref,
                      "quote": quote, "method": method})
     return rows
+
+
+def upload_evidence(audit, claim, source, llm):
+    """Require the correct document, reference, topic and original text for a citation."""
+    references = {d["category"]: d["reference"] for d in claim.settlement.values["deductions"]}
+    rows = []
+    offline = False
+    try:
+        search = make_upload_search(claim.clauses, source)
+    except Exception:
+        # A numbered, validated clause is still usable if embeddings are unavailable.
+        offline = True
+
+    for row in audit["deductions"]:
+        if row["finding"] == "MATCH":
+            continue
+        category = row["category"]
+        ref = references.get(category)
+        clause = claim.clauses.get(ref)
+        if not clause or clause.topic != category:
+            rows.append({"category": category, "status": "NO_EVIDENCE",
+                         "reason": "Missing or mismatched reference in the settlement letter."})
+            continue
+        if not offline:
+            try:
+                heading, terms = TOPICS[category]
+                results = search(f"Clause {ref} {heading} {terms}", top_k=5)
+                hit = any(d.metadata.get("source") == source and
+                          d.metadata.get("number") == ref and
+                          d.metadata.get("page") == clause.heading.page - 1 and
+                          d.page_content == clause.text for d in results)
+            except Exception:
+                offline = True
+            else:
+                if not hit:
+                    rows.append({"category": category, "status": "NO_EVIDENCE",
+                                 "reason": "Retrieval did not return the cited clause."})
+                    continue
+        if offline:
+            quote, method = clause.body, "Direct clause lookup"
+        else:
+            quote, method = _select_quote(llm, category, clause.body)
+        first, last = clause.pages_for(quote)
+        rows.append({
+            "category": category, "status": row["finding"], "source": source,
+            "clause": ref, "page": first, "end_page": last if last != first else None,
+            "quote": quote, "method": method,
+            "explanation": _explain(row, claim.bill.values, claim.policy.values),
+        })
+    warning = ("Hybrid search was unavailable. Check citations marked Direct clause lookup."
+               if offline else None)
+    return rows, warning
 
 
 def print_policy_evidence(audit, policy, policy_text, bill_text, settlement_text):
